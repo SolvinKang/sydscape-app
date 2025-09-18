@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>SydScape</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="leaflet.css" />
+  <style>
+    body { margin:0; font-family: Arial, sans-serif; }
+    header {
+      background:#2c3e50; color:#fff; padding:15px; text-align:center;
+      font-size: 1.5em; font-weight:bold;
+    }
+    #map { height: calc(100vh - 60px); }
+
+    /* Left: dataset toggles (yours) */
+    .layer-panel {
+      position: absolute; top: 80px; left: 15px; background: white;
+      padding: 12px 16px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+      z-index: 1000; font-size: 14px; line-height: 1.6; max-width: 240px;
+    }
+    .layer-panel h3 { margin: 0 0 8px; font-size: 16px; color: #2c3e50; }
+    .layer-panel label { display: flex; align-items: center; margin-bottom: 6px; cursor: pointer; }
+    .layer-panel input[type="checkbox"] { margin-right: 8px; }
+    .legend-color { width: 14px; height: 14px; display: inline-block; margin-right: 6px; border: 1px solid #999; }
+
+    /* Right: weights + actions */
+    .score-panel {
+      position: absolute; top: 80px; right: 15px; background: white;
+      padding: 12px 16px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+      z-index: 1000; font-size: 14px; line-height: 1.35; width: 280px;
+    }
+    .score-panel h3 { margin: 0 0 8px; font-size: 16px; color: #2c3e50; }
+    .row { display: grid; grid-template-columns: 80px 1fr 40px; gap: 6px; align-items: center; margin: 6px 0; }
+    .row input[type=range] { width: 100%; }
+    .btn { display:inline-block; border:0; border-radius:8px; padding:8px 10px; background:#2c3e50; color:#fff; cursor:pointer; }
+    .btn:disabled { opacity:.6; cursor:default; }
+    .picks { margin-top:8px; max-height:160px; overflow:auto; border-top:1px solid #eee; padding-top:8px; }
+    .pick-item { font-size: 13px; margin-bottom:6px; }
+    .legend { margin-top:8px; font-size:12px; }
+    .legend span { display:inline-block; width:18px; height:12px; margin-right:4px; vertical-align:middle; }
+  </style>
+</head>
+<body>
+  <header>SydScape</header>
+  <div id="map"></div>
+
+  <!-- Left: your dataset toggles -->
+  <div class="layer-panel">
+    <h3>Datasets</h3>
+    <label><input type="checkbox" id="parks" checked> <span class="legend-color" style="background:green;"></span>Parks</label>
+    <label><input type="checkbox" id="libraries" checked> <span class="legend-color" style="background:blue;"></span>Libraries</label>
+    <label><input type="checkbox" id="alcohol" checked> <span class="legend-color" style="background:red;"></span>Alcohol-Free Zones</label>
+    <label><input type="checkbox" id="sports" checked> <span class="legend-color" style="background:orange;"></span>Sports</label>
+  </div>
+
+  <!-- Right: weights + actions -->
+  <div class="score-panel">
+    <h3>Liveability</h3>
+    <div class="row">
+      <div>Parks</div>
+      <input id="wParks" type="range" min="0" max="100" value="25">
+      <div><span id="wParksV">25</span></div>
+    </div>
+    <div class="row">
+      <div>Sports</div>
+      <input id="wSports" type="range" min="0" max="100" value="25">
+      <div><span id="wSportsV">25</span></div>
+    </div>
+    <div class="row">
+      <div>Libraries</div>
+      <input id="wLibs" type="range" min="0" max="100" value="25">
+      <div><span id="wLibsV">25</span></div>
+    </div>
+    <div class="row">
+      <div>Transit*</div>
+      <input id="wTransit" type="range" min="0" max="100" value="25" disabled>
+      <div><span id="wTransitV">0</span></div>
+    </div>
+    <div style="font-size:12px;color:#666;margin-top:4px;">*Transit placeholder (no layer yet)</div>
+    <div style="margin-top:8px;">
+      <button id="btnTop" class="btn">Recommend Top 10</button>
+      <button id="btnToggleHex" class="btn" style="background:#4e79a7;">Toggle Overlay</button>
+    </div>
+    <div class="legend">
+      <div><span style="background:#1a9850"></span>80–100</div>
+      <div><span style="background:#66bd63"></span>60–79</div>
+      <div><span style="background:#fdae61"></span>40–59</div>
+      <div><span style="background:#f46d43"></span>20–39</div>
+      <div><span style="background:#d73027"></span>0–19</div>
+    </div>
+    <div class="picks" id="picks"></div>
+  </div>
+
+  <script src="leaflet.js"></script>
+  <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+  <script>
+    // Basic map
+    const map = L.map('map').setView([-33.8688, 151.2093], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors' }).addTo(map);
+
+    // Toggleable raw layers
+    const layers = {};
+
+    function loadGeoJSON(url, options, layerName, id) {
+      return fetch(url)
+        .then(r => r.json())
+        .then(data => {
+          const layer = L.geoJSON(data, {
+            style: options.style,
+            pointToLayer: options.pointToLayer,
+            onEachFeature: (feature, layer) => {
+              const props = feature.properties || {};
+              const name = props.name || props.Name || "Unknown location";
+              const address = props.address || props.Address || "";
+              let gmapLink = "";
+              if (feature.geometry && feature.geometry.type === "Point") {
+                const [lng, lat] = feature.geometry.coordinates;
+                gmapLink = `<br><a href="https://www.google.com/maps?q=${lat},${lng}" target="_blank">📍 View on Google Maps</a>`;
+              }
+              const popup = `
+                <div style="font-family:Arial; font-size:14px;">
+                  <h4 style="margin:0; color:#2c3e50;">${name}</h4>
+                  ${address ? `<p><strong>Address:</strong> ${address}</p>` : ""}
+                  ${gmapLink}
+                </div>`;
+              layer.bindPopup(popup);
+            }
+          });
+          layers[id] = layer;
+          layer.addTo(map); // default on
+
+          // checkbox
+          document.getElementById(id).addEventListener('change', function() {
+            this.checked ? map.addLayer(layer) : map.removeLayer(layer);
+          });
+
+          return { id, data, layer };
+        });
+    }
+
+    // Load your datasets
+    const loadAll = Promise.all([
+      loadGeoJSON('data/Parks.geojson', {
+        style: { color: 'green', weight: 1, fillOpacity: 0.4 }
+      }, 'Parks', 'parks'),
+      loadGeoJSON('data/Library.geojson', {
+        pointToLayer: (f, latlng) => L.circleMarker(latlng, {
+          radius: 6, fillColor: "blue", color: "#000", weight: 1, fillOpacity: 0.8
+        })
+      }, 'Libraries', 'libraries'),
+      loadGeoJSON('data/Alcohol_free_zones.geojson', {
+        style: { color: 'red', weight: 2, dashArray: '5,5', fillOpacity: 0 }
+      }, 'Alcohol-Free Zones', 'alcohol'),
+      loadGeoJSON('data/Sports.geojson', {
+        pointToLayer: (f, latlng) => L.circleMarker(latlng, {
+          radius: 6, fillColor: "orange", color: "#000", weight: 1, fillOpacity: 0.8
+        })
+      }, 'Sports', 'sports')
+    ]);
+
+    // ===== Liveability overlay (hex + scores) =====
+    let parksFC, sportsFC, librariesFC;     // turf FeatureCollections
+    let hex, hexLayer, highlightGroup;
+
+    const caps = {
+      parkDistCap: 1200,                 // metres
+      sportsCountCap: 5,
+      libsCountCap: 5,
+      radii: { sports: 800, libs: 800 }  // metres
+    };
+
+    const weights = { park:25, sport:25, libs:25, transit:0 };
+
+    function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+    function scoreLowerBetter(value, cap){ return Math.round(100 * clamp01(1 - Math.min(value,cap)/cap)); }
+    function scoreHigherBetter(value, cap){ return Math.round(100 * clamp01(Math.min(value,cap)/cap)); }
+
+    function nearestDistanceToPolygon(coord, polygonFC) {
+      if (!polygonFC || !polygonFC.features.length) return caps.parkDistCap;
+      // Approximate by nearest polygon centroid (fast & good enough here)
+      const centroids = turf.featureCollection(polygonFC.features.map(f => turf.centroid(f)));
+      const nearest = turf.nearestPoint(turf.point(coord), centroids);
+      return turf.distance(turf.point(coord), nearest, {units:'kilometers'}) * 1000;
+    }
+    function countWithinRadius(coord, pointsFC, radiusM) {
+      if (!pointsFC) return 0;
+      const buffer = turf.buffer(turf.point(coord), radiusM/1000, {units:'kilometers'});
+      return turf.pointsWithinPolygon(pointsFC, buffer).features.length;
+    }
+
+    function colourForScore(s){
+      return s >= 80 ? '#1a9850' :
+             s >= 60 ? '#66bd63' :
+             s >= 40 ? '#fdae61' :
+             s >= 20 ? '#f46d43' : '#d73027';
+    }
+
+    function computeOverall(p){
+      const wSum = weights.park + weights.sport + weights.libs + weights.transit;
+      if (!wSum) return 0;
+      return (weights.park*p.parkScore + weights.sport*p.sportScore + weights.libs*p.libScore) / wSum;
+    }
+
+    function styleFn(feat){
+      const s = computeOverall(feat.properties);
+      return { fillColor: colourForScore(s), color:'#888', weight:0.5, fillOpacity:.75 };
+    }
+
+    function buildHexAndIndicators() {
+      // Sydney-ish bbox; adjust if needed
+      const bbox = [150.8, -34.1, 151.4, -33.6];
+      hex = turf.hexGrid(bbox, 0.5, {units:'kilometers'}); // ~500m
+
+      hex.features.forEach(cell => {
+        const c = turf.centroid(cell).geometry.coordinates;
+        const parkDist = nearestDistanceToPolygon(c, parksFC);
+        const sportsCount = countWithinRadius(c, sportsFC, caps.radii.sports);
+        const libsCount   = countWithinRadius(c, librariesFC, caps.radii.libs);
+
+        const parkScore  = scoreLowerBetter(parkDist, caps.parkDistCap);
+        const sportScore = scoreHigherBetter(sportsCount, caps.sportsCountCap);
+        const libScore   = scoreHigherBetter(libsCount,   caps.libsCountCap);
+
+        Object.assign(cell.properties, {
+          parkDist, sportsCount, libsCount,
+          parkScore, sportScore, libScore
+        });
+      });
+    }
+
+    function drawChoropleth() {
+      if (hexLayer) { hexLayer.remove(); hexLayer = null; }
+      hexLayer = L.geoJSON(hex, {
+        style: styleFn,
+        onEachFeature: (feature, layer) => {
+          const p = feature.properties;
+          const overall = Math.round(computeOverall(p));
+          const c = turf.centroid(feature).geometry.coordinates;
+          const gmaps = `https://www.google.com/maps?q=${c[1]},${c[0]}`;
+          layer.bindPopup(
+            `<strong>Liveability: ${overall}/100</strong><br>
+             Parks: ${p.parkScore} | Sports: ${p.sportScore} | Libraries: ${p.libScore}<br>
+             <small>nearest park: ${Math.round(p.parkDist)} m; sports ≤800 m: ${p.sportsCount}; libraries ≤800 m: ${p.libsCount}</small><br>
+             <a target="_blank" href="${gmaps}">Open in Google Maps</a>`
+          );
+        }
+      }).addTo(map);
+    }
+
+    function updateWeightsUI(){
+      document.getElementById('wParksV').textContent = weights.park;
+      document.getElementById('wSportsV').textContent = weights.sport;
+      document.getElementById('wLibsV').textContent   = weights.libs;
+      document.getElementById('wTransitV').textContent= weights.transit;
+    }
+
+    function recolour() {
+      if (hexLayer) hexLayer.setStyle(styleFn);
+    }
+
+    function recommendTop(n=10) {
+      if (!hex) return [];
+      const ranked = hex.features
+        .map(f => ({ feature: f, score: Math.round(computeOverall(f.properties)) }))
+        .sort((a,b)=> b.score - a.score)
+        .slice(0, n);
+
+      if (highlightGroup) { map.removeLayer(highlightGroup); }
+      highlightGroup = L.featureGroup(ranked.map(r =>
+        L.geoJSON(r.feature, { style: { color:'#000', weight:2, fillOpacity:0 } })
+      )).addTo(map);
+      map.fitBounds(highlightGroup.getBounds());
+
+      const picksDiv = document.getElementById('picks');
+      picksDiv.innerHTML = ranked.map((r,i)=>{
+        const c = turf.centroid(r.feature).geometry.coordinates;
+        const link = `https://www.google.com/maps?q=${c[1]},${c[0]}`;
+        return `<div class="pick-item"><strong>#${i+1}</strong> · ${r.score}/100 · <a target="_blank" href="${link}">Open</a></div>`;
+      }).join('');
+    }
+
+    // Wire up after data loads
+    loadAll.then(([parksLoad, libsLoad, alcoholLoad, sportsLoad]) => {
+      // Prepare turf feature collections
+      parksFC     = parksLoad.data;     // polygons
+      sportsFC    = sportsLoad.data;    // points
+      librariesFC = libsLoad.data;      // points
+
+      // Build hex once, compute indicators once
+      buildHexAndIndicators();
+      drawChoropleth();
+      updateWeightsUI();
+
+      // Sliders
+      const sp = [
+        ['wParks',  'park'],
+        ['wSports', 'sport'],
+        ['wLibs',   'libs']
+      ];
+      sp.forEach(([id,key])=>{
+        const el = document.getElementById(id);
+        el.addEventListener('input', ()=>{
+          weights[key] = parseInt(el.value,10);
+          document.getElementById(id+'V').textContent = weights[key];
+          recolour();
+        });
+      });
+
+      // Buttons
+      document.getElementById('btnTop').addEventListener('click', ()=> recommendTop(10));
+      document.getElementById('btnToggleHex').addEventListener('click', ()=>{
+        if (hexLayer && map.hasLayer(hexLayer)) { map.removeLayer(hexLayer); }
+        else if (hexLayer) { hexLayer.addTo(map); }
+      });
+    }).catch(err => {
+      console.error(err);
+      alert('Failed to load one or more datasets. Check file paths and try again.');
+    });
+  </script>
+</body>
+</html>
